@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  RUST_TOOLCHAIN: '1.87.0'
+  RUST_TOOLCHAIN: '1.88.0'
   TARGET: x86_64-unknown-linux-gnu
 
 defaults:
@@ -83,7 +83,7 @@ jobs:
           cp "${{ matrix.dir }}/target/${TARGET}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: bin-${{ matrix.crate }}
           path: dist/${{ matrix.bin }}
