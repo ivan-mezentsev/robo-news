@@ -7,6 +7,8 @@ use std::io::Write;
 use std::path::Path;
 use std::{thread, time::Duration};
 
+mod pow;
+
 const DB_PATH: &str = "data/news.db";
 const DATA_DIR: &str = "data";
 const DOWNLOAD_INTERVAL_SECS: u64 = 60; // 1 minute
@@ -28,11 +30,13 @@ fn main() -> Result<()> {
     let conn = init_db()?;
     init_data_dir()?;
     
+    let client = pow::build_client()?;
+
     log("[INFO] Starting downloader...")?;
     
     // Main loop - run every minute
     loop {
-        if let Err(e) = run_downloader(&conn) {
+        if let Err(e) = run_downloader(&conn, &client) {
             log(&format!("[ERROR] Error during downloading: {}", e))?;
         }
         
@@ -58,7 +62,7 @@ fn init_data_dir() -> Result<()> {
     Ok(())
 }
 
-fn run_downloader(conn: &Connection) -> Result<()> {
+fn run_downloader(conn: &Connection, client: &Client) -> Result<()> {
     log("[INFO] Checking for new news items to download")?;
     
     // Fetch news items with "new" status
@@ -73,7 +77,7 @@ fn run_downloader(conn: &Connection) -> Result<()> {
     
     // Download each news item
     for item in news_items {
-        match download_news_item(&item) {
+        match download_news_item(client, &item) {
             Ok(_) => {
                 // Update status to "downloaded"
                 update_status(conn, &item.id, "downloaded")?;
@@ -110,12 +114,8 @@ fn fetch_new_items(conn: &Connection) -> Result<Vec<NewsItem>> {
     Ok(news_items)
 }
 
-fn download_news_item(item: &NewsItem) -> Result<()> {
-    let client = Client::new();
-    let response = client
-        .get(&item.url)
-        .send()
-        .context("Failed to send request")?;
+fn download_news_item(client: &Client, item: &NewsItem) -> Result<()> {
+    let response = pow::get_with_pow(client, &item.url)?;
     
     if !response.status().is_success() {
         return Err(anyhow::anyhow!("HTTP error: {}", response.status()));

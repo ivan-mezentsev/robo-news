@@ -10,6 +10,8 @@ use std::io::Write;
 use std::path::Path;
 use std::{thread, time::Duration};
 
+mod pow;
+
 const DB_PATH: &str = "data/news.db";
 const PARSE_INTERVAL_SECS: u64 = 600; // 10 minutes
 
@@ -31,11 +33,13 @@ fn main() -> Result<()> {
         return Err(anyhow::anyhow!("FEED1_URL environment variable is empty"));
     }
     
+    let client = pow::build_client()?;
+
     log("[INFO] Starting...")?;
     
     // Main loop - run every 10 minutes
     loop {
-        if let Err(e) = run_parser(&conn, &feed1_url) {
+        if let Err(e) = run_parser(&conn, &client, &feed1_url) {
             log(&format!("[ERROR] Error during parsing: {}", e))?;
         }
         
@@ -63,11 +67,11 @@ fn init_db() -> Result<Connection> {
     Ok(conn)
 }
 
-fn run_parser(conn: &Connection, feed_url: &str) -> Result<()> {
+fn run_parser(conn: &Connection, client: &Client, feed_url: &str) -> Result<()> {
     log(&format!("[INFO] Starting parsing {}\"", feed_url))?;
     
     // Fetch and parse the webpage
-    let news_items = fetch_news(feed_url).context("Failed to fetch news")?;
+    let news_items = fetch_news(client, feed_url).context("Failed to fetch news")?;
     
     // Process and store new items
     let mut new_count = 0;
@@ -83,12 +87,8 @@ fn run_parser(conn: &Connection, feed_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn fetch_news(feed_url: &str) -> Result<Vec<NewsItem>> {
-    let client = Client::new();
-    let response = client
-        .get(feed_url)
-        .send()
-        .context("Failed to send request")?;
+fn fetch_news(client: &Client, feed_url: &str) -> Result<Vec<NewsItem>> {
+    let response = pow::get_with_pow(client, feed_url)?;
     
     let html = response
         .text()
