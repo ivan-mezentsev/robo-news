@@ -10,6 +10,9 @@ use std::{thread, time::Duration};
 use std::sync::Arc;
 use thiserror::Error;
 
+#[path = "../../common/openai_responses.rs"]
+mod openai_responses;
+
 const DB_PATH: &str = "data/news.db";
 const DATA_DIR: &str = "data";
 const TRANSLATE_INTERVAL_SECS: u64 = 60; // Reduce interval for testing
@@ -19,6 +22,7 @@ enum AiProviderType {
     OpenRouter,
     Perplexity,
     Gemini,
+    OpenaiResponses,
 }
 
 impl AiProviderType {
@@ -27,8 +31,9 @@ impl AiProviderType {
             "openrouter" => Ok(Self::OpenRouter),
             "perplexity" => Ok(Self::Perplexity),
             "gemini" => Ok(Self::Gemini),
+            "openairesponses" => Ok(Self::OpenaiResponses),
             other => Err(anyhow!(
-                "AI_PROVIDER_TRANSLATOR_TYPE must be either 'OpenRouter', 'Perplexity', or 'Gemini' (got '{}')",
+                "AI_PROVIDER_TRANSLATOR_TYPE must be one of 'OpenRouter', 'Perplexity', 'Gemini', or 'OpenaiResponses' (got '{}')",
                 other
             )),
         }
@@ -465,7 +470,7 @@ fn translate_content(content: &str, provider: &AiProviderConfig, prompt: &str) -
         .build()
         .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
     
-    let messages = vec![
+    let messages = || vec![
         Message {
             role: "system".to_string(),
             content: prompt.to_string(),
@@ -477,6 +482,7 @@ fn translate_content(content: &str, provider: &AiProviderConfig, prompt: &str) -
     ];
     
     match provider.provider_type {
+        AiProviderType::OpenaiResponses => openai_responses::send(&client, provider, prompt, content),
         AiProviderType::OpenRouter => {
             if let Some(reasoning) = &provider.reasoning {
                 let _ = write_log(&format!(
@@ -487,7 +493,7 @@ fn translate_content(content: &str, provider: &AiProviderConfig, prompt: &str) -
 
             let request = OpenRouterChatRequest {
                 model: provider.model.clone(),
-                messages,
+                messages: messages(),
                 reasoning: provider.reasoning.clone(),
             };
 
@@ -518,7 +524,7 @@ fn translate_content(content: &str, provider: &AiProviderConfig, prompt: &str) -
 
             let request = PerplexityChatRequest {
                 model: provider.model.clone(),
-                messages,
+                messages: messages(),
                 reasoning_effort,
             };
 
@@ -558,7 +564,7 @@ fn translate_content(content: &str, provider: &AiProviderConfig, prompt: &str) -
 
             let request = GeminiChatRequest {
                 model: provider.model.clone(),
-                messages,
+                messages: messages(),
                 stream: provider.api_url.as_ref().map(|_| false),
                 reasoning_effort,
             };
@@ -672,12 +678,18 @@ fn parse_chat_response(response: reqwest::blocking::Response) -> Result<(String,
     }
 
     let choice = &response_data.choices[0];
-    let translated_content = choice.message.content.clone();
-    let finish_reason = choice.finish_reason.clone();
+    finish_provider_response(status, &choice.message.content, choice.finish_reason.clone())
+}
+
+fn finish_provider_response(
+    status: reqwest::StatusCode,
+    content: &str,
+    finish_reason: Option<String>,
+) -> Result<(String, Option<String>), ApiError> {
 
     // Check HTTP status AFTER parsing, as API might return error status but valid JSON body
     if !status.is_success() {
-        let cleaned_content = post_process_html_response(&translated_content);
+        let cleaned_content = post_process_html_response(content);
 
         // Defensive validation: ensure we actually got HTML back.
         // If the model returns meta-text (reasoning, instructions, markdown), force a retry.
@@ -715,7 +727,7 @@ fn parse_chat_response(response: reqwest::blocking::Response) -> Result<(String,
                 status, reason
             ));
 
-            let cleaned_content = post_process_html_response(&translated_content);
+            let cleaned_content = post_process_html_response(content);
 
             if !looks_like_html(&cleaned_content) {
                 let _ = write_log(
@@ -730,7 +742,7 @@ fn parse_chat_response(response: reqwest::blocking::Response) -> Result<(String,
         }
     }
 
-    let cleaned_content = post_process_html_response(&translated_content);
+    let cleaned_content = post_process_html_response(content);
     if !looks_like_html(&cleaned_content) {
         let _ = write_log(
             "[WARN] AI provider returned success status but cleaned content does not look like HTML. Forcing finish_reason='error' to trigger retry."
