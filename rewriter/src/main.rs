@@ -692,19 +692,12 @@ fn finish_provider_response(
 }
 
 fn read_ai_provider_reasoning_from_env() -> Option<ReasoningConfig> {
-    // Env-driven, optional behavior:
-    // - if neither env is provided (or both empty), behave as before (no `reasoning` field)
-    // - if provided, attach `reasoning` object to request
     let enabled_raw = env::var("AI_PROVIDER_REWRITER_REASONING_ENABLED").ok();
-    let effort_raw = env::var("AI_PROVIDER_REWRITER_REASONING_EFFORT").ok();
+    let effort = env::var("AI_PROVIDER_REWRITER_REASONING_EFFORT").ok();
 
     let mut enabled = enabled_raw
         .as_deref()
         .and_then(parse_optional_bool_env);
-
-    let effort = effort_raw
-        .as_deref()
-        .and_then(parse_optional_effort_env);
 
     // Convenience + explicitness:
     // If effort is provided but enabled isn't, set enabled based on effort.
@@ -737,26 +730,6 @@ fn parse_optional_bool_env(value: &str) -> Option<bool> {
         _ => {
             let _ = write_log(&format!(
                 "[WARN] AI_PROVIDER_REWRITER_REASONING_ENABLED has invalid value '{}'. Ignoring.",
-                v
-            ));
-            None
-        }
-    }
-}
-
-fn parse_optional_effort_env(value: &str) -> Option<String> {
-    let v = value.trim();
-    if v.is_empty() || v == "-" {
-        return None;
-    }
-
-    // Docs allow: xhigh, high, medium, low, minimal, none
-    let normalized = v.to_ascii_lowercase();
-    match normalized.as_str() {
-        "xhigh" | "high" | "medium" | "low" | "minimal" | "none" => Some(normalized),
-        _ => {
-            let _ = write_log(&format!(
-                "[WARN] AI_PROVIDER_REWRITER_REASONING_EFFORT has invalid value '{}'. Allowed: xhigh|high|medium|low|minimal|none. Ignoring.",
                 v
             ));
             None
