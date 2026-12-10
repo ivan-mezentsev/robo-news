@@ -1,28 +1,31 @@
-use anyhow::{Context, Result, anyhow};
+mod template;
+
+use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use image::ImageFormat;
+use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::header::CONTENT_TYPE;
 use rusqlite::{params, Connection, Row};
-use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Write, stdout};
+use std::io::{stdout, Cursor, Read, Write};
 use std::path::Path;
-use std::{thread, time::Duration};
 use std::sync::Arc;
+use std::{thread, time::Duration};
+use template::RequestTemplate;
 use thiserror::Error;
 
 const DB_PATH: &str = "data/news.db";
 const DATA_DIR: &str = "data";
 const ILLUSTRATE_INTERVAL_SECS: u64 = 60; // Reduce interval for testing
-const XAI_DEFAULT_ASPECT_RATIO: &str = "auto";
-const XAI_DEFAULT_RESOLUTION: &str = "1k";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AiProviderType {
     OpenRouter,
     Gemini,
     Xai,
+    Meta,
 }
 
 impl AiProviderType {
@@ -31,29 +34,48 @@ impl AiProviderType {
             "openrouter" => Ok(Self::OpenRouter),
             "gemini" => Ok(Self::Gemini),
             "xai" => Ok(Self::Xai),
+            "meta" => Ok(Self::Meta),
             other => Err(anyhow!(
-                "AI_PROVIDER_ILLUSTRATOR_TYPE must be either 'OpenRouter', 'Gemini', or 'XAI' for illustrator service (got '{}')",
+                "AI_PROVIDER_ILLUSTRATOR_TYPE must be 'OpenRouter', 'Gemini', 'XAI', or 'META' for illustrator service (got '{}')",
                 other
             )),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-struct XaiImageConfig {
-    aspect_ratio: String,
-    resolution: String,
-}
-
-#[derive(Debug, Clone)]
 struct AiProviderConfig {
     provider_type: AiProviderType,
     api_key: String,
     api_url: Option<String>,
-    model: String,
-    prompt: String,
-    reasoning: Option<ReasoningConfig>,
-    xai_image_config: Option<XaiImageConfig>,
+    template: RequestTemplate,
+}
+
+impl AiProviderConfig {
+    fn request(&self, client: &Client, news: &str) -> Result<RequestBuilder, ApiError> {
+        let url = self.api_url.as_deref().unwrap_or(match self.provider_type {
+            AiProviderType::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+            AiProviderType::Gemini => {
+                "https://generativelanguage.googleapis.com/v1beta/interactions"
+            }
+            AiProviderType::Xai => "https://api.x.ai/v1/images/generations",
+            AiProviderType::Meta => "https://api.meta.ai/v1/images/generations",
+        });
+        let body = self
+            .template
+            .render(news)
+            .map_err(|e| ApiError::ConfigurationError(e.to_string()))?;
+        let post = client
+            .post(url)
+            .timeout(Duration::from_secs(300))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body);
+        Ok(match self.provider_type {
+            AiProviderType::Gemini => post
+                .header("x-goog-api-key", &self.api_key)
+                .header("Api-Revision", "2026-05-20"),
+            _ => post.bearer_auth(&self.api_key),
+        })
+    }
 }
 
 struct NewsItem {
@@ -67,111 +89,6 @@ struct NewsItem {
     #[allow(dead_code)]
     date: String,
     status: String,
-}
-
-#[derive(Serialize)]
-struct OpenRouterChatRequest {
-    model: String,
-    messages: Vec<Message>,
-    modalities: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<ReasoningConfig>,
-}
-
-#[derive(Serialize)]
-struct XaiImageGenerationRequest {
-    model: String,
-    prompt: String,
-    aspect_ratio: String,
-    resolution: String,
-    response_format: String,
-}
-
-// Gemini image generation (text-to-image) docs:
-// - https://ai.google.dev/gemini-api/docs/image-generation
-// Endpoint:
-//   POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
-// Auth:
-//   x-goog-api-key: <API_KEY>
-// Request:
-//   generationConfig.responseModalities: ["TEXT", "IMAGE"]
-#[derive(Serialize)]
-struct GeminiGenerateContentRequest {
-    contents: Vec<GeminiContent>,
-    #[serde(rename = "generationConfig")]
-    generation_config: GeminiGenerationConfig,
-}
-
-#[derive(Serialize)]
-struct GeminiContent {
-    parts: Vec<GeminiPart>,
-}
-
-#[derive(Serialize)]
-struct GeminiPart {
-    text: String,
-}
-
-#[derive(Serialize)]
-struct GeminiGenerationConfig {
-    #[serde(rename = "responseModalities")]
-    response_modalities: Vec<String>,
-}
-
-#[derive(Deserialize, Debug)]
-struct GeminiGenerateContentResponse {
-    candidates: Vec<GeminiCandidate>,
-}
-
-#[derive(Deserialize, Debug)]
-struct GeminiCandidate {
-    content: GeminiCandidateContent,
-}
-
-#[derive(Deserialize, Debug)]
-struct GeminiCandidateContent {
-    parts: Vec<GeminiResponsePart>,
-}
-
-#[derive(Deserialize, Debug)]
-struct GeminiResponsePart {
-    #[allow(dead_code)]
-    text: Option<String>,
-    #[serde(default)]
-    #[serde(alias = "inline_data")]
-    #[serde(alias = "inlineData")]
-    inline_data: Option<GeminiInlineData>,
-}
-
-#[derive(Deserialize, Debug)]
-struct GeminiInlineData {
-    #[serde(default)]
-    #[serde(alias = "mime_type")]
-    #[serde(alias = "mimeType")]
-    mime_type: Option<String>,
-    data: String,
-}
-
-#[derive(Serialize, Debug, Clone)]
-struct ReasoningConfig {
-    /// When set, explicitly enables/disables reasoning.
-    ///
-    /// OpenRouter docs: https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
-    #[serde(skip_serializing_if = "Option::is_none")]
-    enabled: Option<bool>,
-
-    /// Reasoning effort level.
-    /// Allowed values include: xhigh, high, medium, low, minimal, none.
-    ///
-    /// OpenRouter docs: https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Message {
-    role: String,
-    content: String,
 }
 
 #[derive(Deserialize, Debug)]
@@ -209,23 +126,6 @@ struct ResponseImageUrl {
     url: String,
 }
 
-#[derive(Deserialize, Debug)]
-struct XaiImageGenerationResponse {
-    data: Vec<XaiGeneratedImage>,
-}
-
-#[derive(Deserialize, Debug)]
-struct XaiGeneratedImage {
-    #[serde(default)]
-    b64_json: Option<String>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    url: Option<String>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    revised_prompt: Option<String>,
-}
-
 fn main() -> Result<()> {
     // Check required environment variables
     let provider_type = AiProviderType::parse(
@@ -233,8 +133,6 @@ fn main() -> Result<()> {
             .context("AI_PROVIDER_ILLUSTRATOR_TYPE environment variable not set")?,
     )?;
 
-    let model = env::var("AI_PROVIDER_ILLUSTRATOR_MODEL")
-        .context("AI_PROVIDER_ILLUSTRATOR_MODEL environment variable not set")?;
     let prompt = env::var("AI_PROVIDER_ILLUSTRATOR_PROMPT")
         .context("AI_PROVIDER_ILLUSTRATOR_PROMPT environment variable not set")?;
     let api_key = env::var("AI_PROVIDER_ILLUSTRATOR_API_KEY")
@@ -243,33 +141,30 @@ fn main() -> Result<()> {
         .ok()
         .filter(|value| !value.trim().is_empty());
 
-    let reasoning = read_ai_provider_reasoning_from_env();
-    let xai_image_config = read_xai_image_config_from_env(provider_type)?;
-
+    let data = env::var("AI_PROVIDER_ILLUSTRATOR_DATA")
+        .context("AI_PROVIDER_ILLUSTRATOR_DATA environment variable not set")?;
+    let template = RequestTemplate::parse(prompt, data)?;
     let provider = AiProviderConfig {
         provider_type,
         api_key,
         api_url,
-        model,
-        prompt,
-        reasoning,
-        xai_image_config,
+        template,
     };
-    
+
     // Initialize database and data directory
     let conn = init_db()?;
     init_data_dir()?;
-    
+
     // Use write_log
     write_log("[INFO] Starting illustrator...")?;
-    
+
     // Main loop - run every minute
     loop {
         if let Err(e) = run_illustrator(&conn, &provider) {
             // Use write_log
             let _ = write_log(&format!("[ERROR] Error in run_illustrator loop: {}", e));
         }
-        
+
         // Use write_log
         let _ = write_log(&format!(
             "[INFO] Sleeping for {} seconds",
@@ -280,12 +175,11 @@ fn main() -> Result<()> {
 }
 
 fn init_db() -> Result<Connection> {
-    let conn = Connection::open(DB_PATH)
-        .context("Failed to open database connection")?;
-    
+    let conn = Connection::open(DB_PATH).context("Failed to open database connection")?;
+
     // No need to create table here as it should already exist
     // We only connect to the existing database
-    
+
     Ok(conn)
 }
 
@@ -299,22 +193,22 @@ fn init_data_dir() -> Result<()> {
 fn run_illustrator(conn: &Connection, provider: &AiProviderConfig) -> Result<()> {
     // Use write_log
     write_log("[INFO] Checking for news items to illustrate")?;
-    
+
     // Fetch news items with "rewriter" or "illustrator_retry" status
     let news_items = fetch_items_to_illustrate(conn)?;
-    
+
     if news_items.is_empty() {
         // Use write_log
         write_log("[INFO] No items to illustrate")?;
         return Ok(());
     }
-    
+
     // Use write_log
     write_log(&format!(
         "[INFO] Found {} items to illustrate",
         news_items.len()
     ))?;
-    
+
     // Process each news item
     for item in news_items {
         let item_id = item.id.clone(); // Clone id for logging in case of error
@@ -367,7 +261,7 @@ fn run_illustrator(conn: &Connection, provider: &AiProviderConfig) -> Result<()>
             }
         }
     }
-    
+
     // Use write_log
     write_log("[INFO] Illustration cycle completed")?;
     Ok(())
@@ -378,12 +272,12 @@ fn fetch_items_to_illustrate(conn: &Connection) -> Result<Vec<NewsItem>> {
         "SELECT id, title, url, date, status FROM news WHERE status = 'rewriter' OR status = 'illustrator_retry' ORDER BY date ASC",
     )?;
     let news_iter = stmt.query_map([], news_item_from_row)?;
-    
+
     let mut news_items = Vec::new();
     for item in news_iter {
         news_items.push(item?);
     }
-    
+
     Ok(news_items)
 }
 
@@ -400,10 +294,10 @@ fn news_item_from_row(row: &Row) -> rusqlite::Result<NewsItem> {
 fn process_news_item(item: &NewsItem, provider: &AiProviderConfig) -> Result<Option<String>> {
     let input_file_path = format!("{}/rewriter_{}.html", DATA_DIR, item.id);
     let output_file_path = format!("{}/illustrator_{}.png", DATA_DIR, item.id);
-    
+
     // Use write_log
     write_log(&format!("[DEBUG] Processing item: {}", item.id))?;
-    
+
     // Ensure file exists before trying to open
     if !Path::new(&input_file_path).exists() {
         return Err(anyhow!("Input file not found: {}", input_file_path));
@@ -411,15 +305,17 @@ fn process_news_item(item: &NewsItem, provider: &AiProviderConfig) -> Result<Opt
     let mut file = File::open(&input_file_path)
         .context(format!("Failed to open input file: {}", input_file_path))?;
     let mut html_content = String::new();
-    file.read_to_string(&mut html_content)
-        .context(format!("Failed to read content from file: {}", input_file_path))?;
-    
+    file.read_to_string(&mut html_content).context(format!(
+        "Failed to read content from file: {}",
+        input_file_path
+    ))?;
+
     // Send to AI provider API and get image bytes + finish_reason
-    let illustrate_result = illustrate_content(&html_content, provider, &provider.prompt);
-    
+    let illustrate_result = illustrate_content(&html_content, provider);
+
     // Match on the actual Result, not a reference
     match &illustrate_result {
-        Ok((ref image_bytes, _)) => {
+        Ok((image_bytes, _)) => {
             write_log(&format!(
                 "[DEBUG] Writing successful image to: {}",
                 output_file_path
@@ -429,15 +325,16 @@ fn process_news_item(item: &NewsItem, provider: &AiProviderConfig) -> Result<Opt
                 .create(true)
                 .truncate(true)
                 .open(&output_file_path)
-                .context(format!("Failed to open/create output file: {}", output_file_path))?;
-            output_file
-                .write_all(image_bytes)
                 .context(format!(
-                    "Failed to write image bytes to output file: {}",
+                    "Failed to open/create output file: {}",
                     output_file_path
                 ))?;
+            output_file.write_all(image_bytes).context(format!(
+                "Failed to write image bytes to output file: {}",
+                output_file_path
+            ))?;
         }
-        Err(ref e @ ApiError::RequestError(_)) => {
+        Err(e @ ApiError::RequestError(_)) => {
             // Borrow the error to avoid moving it
             // Use write_log
             write_log(&format!(
@@ -447,17 +344,17 @@ fn process_news_item(item: &NewsItem, provider: &AiProviderConfig) -> Result<Opt
             // Convert ApiError directly to anyhow::Error
             return Err(anyhow!(e.clone()));
         }
-        Err(ref e @ ApiError::ParseError(_)) => {
+        Err(e @ ApiError::ParseError(_)) => {
             // Borrow the error
             // Use write_log
-             write_log(&format!(
+            write_log(&format!(
                 "[ERROR] Failed to parse API response for item {}: {}. No image to save.",
                 item.id, e
             ))?;
             // Convert ApiError directly to anyhow::Error
             return Err(anyhow!(e.clone()));
         }
-        Err(ref e @ ApiError::ConfigurationError(_)) => {
+        Err(e @ ApiError::ConfigurationError(_)) => {
             write_log(&format!(
                 "[ERROR] Invalid illustrator provider configuration for item {}: {}. No image to save.",
                 item.id, e
@@ -467,7 +364,7 @@ fn process_news_item(item: &NewsItem, provider: &AiProviderConfig) -> Result<Opt
         Err(ApiError::ApiReturnedError { .. }) => {
             // Controlled error: we return finish_reason to let caller set illustrator_retry.
         }
-        Err(ref e @ ApiError::EmptyImageData) => {
+        Err(e @ ApiError::EmptyImageData) => {
             write_log(&format!(
                 "[ERROR] AI provider returned empty image data for item {}: {}. No image to save.",
                 item.id, e
@@ -485,386 +382,230 @@ fn process_news_item(item: &NewsItem, provider: &AiProviderConfig) -> Result<Opt
     }
 }
 
-fn illustrate_content(content: &str, provider: &AiProviderConfig, prompt: &str) -> Result<(Vec<u8>, Option<String>), ApiError> {
+#[derive(Deserialize)]
+struct Interaction {
+    status: Option<String>,
+    #[serde(default)]
+    steps: Vec<InteractionStep>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InteractionStep {
+    ModelOutput {
+        content: Vec<InteractionContent>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InteractionContent {
+    Image {
+        data: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct GenerationResponse {
+    data: Vec<GeneratedImage>,
+}
+
+#[derive(Deserialize)]
+struct GeneratedImage {
+    b64_json: Option<String>,
+    url: Option<String>,
+}
+
+fn decode_base64(data: &str) -> Result<Vec<u8>, ApiError> {
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(parse_error)
+}
+
+fn parse_error(error: impl Into<anyhow::Error>) -> ApiError {
+    ApiError::ParseError(Arc::new(error.into()))
+}
+
+fn request_error(error: reqwest::Error) -> ApiError {
+    ApiError::RequestError(Arc::new(error))
+}
+
+fn illustrate_content(
+    news: &str,
+    provider: &AiProviderConfig,
+) -> Result<(Vec<u8>, Option<String>), ApiError> {
     let client = Client::builder()
-        .timeout(Duration::from_secs(120)) // Set timeout to 120 seconds
+        .timeout(Duration::from_secs(120))
         .build()
-        .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
-
-    match provider.provider_type {
-        AiProviderType::OpenRouter => {
-            // OpenRouter image generation (docs):
-            // - Request: POST https://openrouter.ai/api/v1/chat/completions with modalities including "image"
-            // - Response: choices[0].message.images[...].image_url.url containing a base64 data URL
-            // Sources:
-            // - https://openrouter.ai/docs/features/multimodal/image-generation
-            // - https://openrouter.ai/docs/guides/overview/multimodal/image-generation
-            // Some image-generation models may ignore system messages.
-            // To guarantee that AI_PROVIDER_ILLUSTRATOR_PROMPT is applied, embed it into the user prompt.
-            let user_prompt = format!("{}\n\n{}", prompt, content);
-            let messages = vec![Message {
-                role: "user".to_string(),
-                content: user_prompt,
-            }];
-
-            let _ = write_log(&format!(
-                "[DEBUG] Request summary: model='{}', prompt_len={}, html_len={}",
-                provider.model,
-                prompt.len(),
-                content.len()
-            ));
-
-            if let Some(reasoning) = &provider.reasoning {
-                let _ = write_log(&format!(
-                    "[DEBUG] OpenRouter reasoning config: enabled={:?}, effort={:?}",
-                    reasoning.enabled, reasoning.effort
-                ));
-            }
-
-            let request = OpenRouterChatRequest {
-                model: provider.model.clone(),
-                messages,
-                // Request only image output.
-                // Some models/providers may not support combined output modalities (image + text),
-                // which can lead to: "No endpoints found that support the requested output modalities".
-                modalities: vec!["image".to_string()],
-                reasoning: provider.reasoning.clone(),
-            };
-
-            let _ = write_log(&format!(
-                "[DEBUG] Sending chat completion (image generation) request to OpenRouter with model: {}",
-                provider.model
-            ));
-
-            let api_url = provider
-                .api_url
-                .as_deref()
-                .unwrap_or("https://openrouter.ai/api/v1/chat/completions");
-
-            let response = client
-                .post(api_url)
-                .header("Authorization", format!("Bearer {}", provider.api_key))
-                .header("Content-Type", "application/json")
-                .json(&request)
+        .map_err(request_error)?;
+    let response = provider
+        .request(&client, news)?
+        .send()
+        .map_err(request_error)?;
+    let status = response.status();
+    let is_event_stream = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"));
+    let text = response.text().map_err(request_error)?;
+    if !status.is_success() {
+        let _ = write_log(&format!(
+            "[WARN] {:?} returned {status}: {}",
+            provider.provider_type,
+            truncate_for_log(&text, 2000)
+        ));
+        return Err(ApiError::ApiReturnedError {
+            status,
+            content: text,
+            finish_reason: Some("error".into()),
+        });
+    }
+    let png = response_image(
+        provider.provider_type,
+        status,
+        is_event_stream,
+        &text,
+        |url| {
+            // Signed image URLs do not require the generation request's credentials.
+            client
+                .get(url)
                 .send()
-                .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.bytes())
+                .map(|bytes| bytes.to_vec())
+                .map_err(|e| request_error(e.without_url()))
+        },
+    )?;
+    Ok((png, None))
+}
 
-            parse_openrouter_image_from_chat_response(&client, response)
+fn response_image(
+    provider: AiProviderType,
+    status: reqwest::StatusCode,
+    is_event_stream: bool,
+    text: &str,
+    download: impl FnOnce(&str) -> Result<Vec<u8>, ApiError>,
+) -> Result<Vec<u8>, ApiError> {
+    let bytes = match provider {
+        AiProviderType::OpenRouter => {
+            let chat: ChatResponse = serde_json::from_str(text).map_err(parse_error)?;
+            let url = chat
+                .choices
+                .first()
+                .and_then(|c| c.message.images.first())
+                .and_then(|i| i.image_url.as_ref())
+                .ok_or(ApiError::EmptyImageData)?;
+            match extract_base64_from_data_url(&url.url) {
+                Some(data) => decode_base64(data)?,
+                None => download(&url.url)?,
+            }
         }
         AiProviderType::Gemini => {
-            // Gemini image generation uses models:generateContent and returns inlineData with base64 image bytes.
-            // Source: https://ai.google.dev/gemini-api/docs/image-generation
-
-            let user_prompt = format!("{}\n\n{}", prompt, content);
-            let request = GeminiGenerateContentRequest {
-                contents: vec![GeminiContent {
-                    parts: vec![GeminiPart { text: user_prompt }],
-                }],
-                generation_config: GeminiGenerationConfig {
-                    response_modalities: vec!["TEXT".to_string(), "IMAGE".to_string()],
-                },
+            let interaction: Interaction = serde_json::from_str(text).map_err(parse_error)?;
+            if let Some(state) = interaction.status.filter(|s| s != "completed") {
+                return Err(ApiError::ApiReturnedError {
+                    status,
+                    content: format!("Gemini interaction status: {state}"),
+                    finish_reason: Some("error".into()),
+                });
+            }
+            let data = interaction
+                .steps
+                .into_iter()
+                .filter_map(|step| match step {
+                    InteractionStep::ModelOutput { content } => Some(content),
+                    InteractionStep::Other => None,
+                })
+                .flatten()
+                .find_map(|block| match block {
+                    InteractionContent::Image { data } => Some(data),
+                    InteractionContent::Other => None,
+                })
+                .ok_or(ApiError::EmptyImageData)?;
+            decode_base64(&data)?
+        }
+        AiProviderType::Xai | AiProviderType::Meta => {
+            let image = if provider == AiProviderType::Meta && is_event_stream {
+                completed_meta_image(text)?
+            } else {
+                serde_json::from_str::<GenerationResponse>(text)
+                    .map_err(parse_error)?
+                    .data
+                    .into_iter()
+                    .next()
+                    .ok_or(ApiError::EmptyImageData)?
             };
-
-            let _ = write_log(&format!(
-                "[DEBUG] Request summary: provider='Gemini', model='{}', prompt_len={}, html_len={}",
-                provider.model,
-                prompt.len(),
-                content.len()
-            ));
-
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-                provider.model
-            );
-            let api_url = provider.api_url.as_deref().unwrap_or(url.as_str());
-
-            let response = client
-                .post(api_url)
-                .header("x-goog-api-key", provider.api_key.clone())
-                .header("Content-Type", "application/json")
-                .json(&request)
-                .send()
-                .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
-
-            parse_gemini_image_from_generate_content_response(response)
+            if let Some(data) = image.b64_json.filter(|s| !s.is_empty()) {
+                decode_base64(&data)?
+            } else if let Some(url) = image.url.filter(|s| !s.is_empty()) {
+                download(&url)?
+            } else {
+                return Err(ApiError::EmptyImageData);
+            }
         }
-        AiProviderType::Xai => {
-            // xAI image generation docs:
-            // - POST https://api.x.ai/v1/images/generations
-            // - Request body supports: model, prompt, aspect_ratio, resolution, response_format
-            // - With response_format="b64_json", image data is returned in data[0].b64_json
-            // Sources:
-            // - https://docs.x.ai/developers/model-capabilities/images/generation
-            // - https://docs.x.ai/developers/rest-api-reference/inference/images
-            let xai_image_config = provider
-                .xai_image_config
-                .as_ref()
-                .ok_or_else(|| ApiError::ConfigurationError("XAI image configuration is missing".to_string()))?;
-
-            let user_prompt = format!("{}\n\n{}", prompt, content);
-            let request = XaiImageGenerationRequest {
-                model: provider.model.clone(),
-                prompt: user_prompt,
-                aspect_ratio: xai_image_config.aspect_ratio.clone(),
-                resolution: xai_image_config.resolution.clone(),
-                response_format: "b64_json".to_string(),
-            };
-
-            let _ = write_log(&format!(
-                "[DEBUG] Request summary: provider='XAI', model='{}', aspect_ratio='{}', resolution='{}', prompt_len={}, html_len={}",
-                provider.model,
-                xai_image_config.aspect_ratio,
-                xai_image_config.resolution,
-                prompt.len(),
-                content.len()
-            ));
-
-            let api_url = provider
-                .api_url
-                .as_deref()
-                .unwrap_or("https://api.x.ai/v1/images/generations");
-
-            let response = client
-                .post(api_url)
-                .header("Authorization", format!("Bearer {}", provider.api_key))
-                .header("Content-Type", "application/json")
-                .json(&request)
-                .send()
-                .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
-
-            parse_xai_image_from_generation_response(response)
-        }
-    }
+    };
+    normalize_to_png(bytes).map_err(|e| ApiError::ApiReturnedError {
+        status,
+        content: e.to_string(),
+        finish_reason: Some("error".into()),
+    })
 }
 
-fn parse_xai_image_from_generation_response(
-    response: reqwest::blocking::Response,
-) -> Result<(Vec<u8>, Option<String>), ApiError> {
-    let status = response.status();
-    let response_text = response
-        .text()
-        .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
-
-    if !status.is_success() {
-        let _ = write_log(&format!(
-            "[WARN] XAI returned non-success status: {}. Body: {}",
-            status,
-            truncate_for_log(&response_text, 2000)
-        ));
-        return Err(ApiError::ApiReturnedError {
-            status,
-            content: response_text,
-            finish_reason: Some("error".to_string()),
-        });
+fn completed_meta_image(stream: &str) -> Result<GeneratedImage, ApiError> {
+    const COMPLETED: &str = "image_generation.completed";
+    #[derive(Deserialize)]
+    struct Event {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(flatten)]
+        image: GeneratedImage,
     }
-
-    let response_data: XaiImageGenerationResponse = match serde_json::from_str(&response_text) {
-        Ok(data) => data,
-        Err(e) => {
-            let _ = write_log(&format!(
-                "[ERROR] Failed to parse XAI image generation JSON. Status: {}. Body: {}",
-                status,
-                truncate_for_log(&response_text, 2000)
-            ));
-            return Err(ApiError::ParseError(Arc::new(e.into())));
+    let mut name = "";
+    let mut data = String::new();
+    for line in stream.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if (name.is_empty() || name == COMPLETED) && !data.is_empty() && data.trim() != "[DONE]"
+            {
+                let event: Event = serde_json::from_str(&data).map_err(parse_error)?;
+                if event.kind.as_deref().unwrap_or(name) == COMPLETED {
+                    return Ok(event.image);
+                }
+            }
+            name = "";
+            data.clear();
+        } else if let Some((field, value)) = line.split_once(':') {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => name = value,
+                "data" => {
+                    data.push_str(value);
+                    data.push('\n');
+                }
+                _ => {}
+            }
         }
-    };
-
-    let _ = write_log(&format!(
-        "[DEBUG] XAI response summary: images={}",
-        response_data.data.len()
-    ));
-
-    let image = response_data.data.first().ok_or(ApiError::EmptyImageData)?;
-    let b64_json = image.b64_json.as_deref().ok_or(ApiError::EmptyImageData)?;
-
-    let raw_image_bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64_json)
-        .map_err(|e| ApiError::ParseError(Arc::new(anyhow!(e))))?;
-
-    let _ = write_log(&format!(
-        "[DEBUG] XAI raw image bytes received: {}",
-        raw_image_bytes.len()
-    ));
-
-    let image_bytes = normalize_xai_image_bytes_to_png(&raw_image_bytes)
-        .map_err(|e| ApiError::ParseError(Arc::new(e)))?;
-
-    let _ = write_log(&format!(
-        "[DEBUG] XAI normalized PNG bytes received: {}",
-        image_bytes.len()
-    ));
-
-    Ok((image_bytes, None))
+    }
+    Err(ApiError::EmptyImageData)
 }
 
-fn parse_gemini_image_from_generate_content_response(
-    response: reqwest::blocking::Response,
-) -> Result<(Vec<u8>, Option<String>), ApiError> {
-    let status = response.status();
-    let response_text = response
-        .text()
-        .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
-
-    if !status.is_success() {
-        let _ = write_log(&format!(
-            "[WARN] Gemini returned non-success status: {}. Body: {}",
-            status,
-            truncate_for_log(&response_text, 2000)
-        ));
-        return Err(ApiError::ApiReturnedError {
-            status,
-            content: response_text,
-            finish_reason: Some("error".to_string()),
-        });
+fn normalize_to_png(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let format = image::guess_format(&bytes).context("Cannot identify generated image format")?;
+    let image = image::load_from_memory_with_format(&bytes, format)
+        .context("Cannot decode generated image")?;
+    if format == ImageFormat::Png {
+        return Ok(bytes);
     }
-
-    let response_data: GeminiGenerateContentResponse = match serde_json::from_str(&response_text) {
-        Ok(data) => data,
-        Err(e) => {
-            let _ = write_log(&format!(
-                "[ERROR] Failed to parse Gemini generateContent JSON. Status: {}. Body: {}",
-                status,
-                truncate_for_log(&response_text, 2000)
-            ));
-            return Err(ApiError::ParseError(Arc::new(e.into())));
-        }
-    };
-
-    let _ = write_log(&format!(
-        "[DEBUG] Gemini response summary: candidates={}",
-        response_data.candidates.len()
-    ));
-
-    let candidate = response_data
-        .candidates
-        .first()
-        .ok_or(ApiError::EmptyImageData)?;
-
-    let image_part = candidate
-        .content
-        .parts
-        .iter()
-        .find(|p| p.inline_data.is_some())
-        .ok_or(ApiError::EmptyImageData)?;
-
-    let inline = image_part.inline_data.as_ref().ok_or(ApiError::EmptyImageData)?;
-    if let Some(mime) = inline.mime_type.as_deref() {
-        let _ = write_log(&format!("[DEBUG] Gemini inlineData mime_type={}", mime));
-    }
-
-    let _ = write_log(&format!(
-        "[DEBUG] Decoding Gemini inlineData base64 payload (chars={})",
-        inline.data.len()
-    ));
-
-    let image_bytes = base64::engine::general_purpose::STANDARD
-        .decode(inline.data.as_str())
-        .map_err(|e| ApiError::ParseError(Arc::new(anyhow!(e))))?;
-
-    let _ = write_log(&format!("[DEBUG] Image bytes received: {}", image_bytes.len()));
-
-    if !looks_like_png(&image_bytes) {
-        let _ = write_log(
-            "[WARN] Gemini returned image bytes, but they do not look like a PNG. Forcing finish_reason='error' to trigger retry."
-        );
-        return Err(ApiError::ApiReturnedError {
-            status,
-            content: "Image bytes are not a valid PNG".to_string(),
-            finish_reason: Some("error".to_string()),
-        });
-    }
-
-    Ok((image_bytes, None))
-}
-
-fn parse_openrouter_image_from_chat_response(
-    client: &Client,
-    response: reqwest::blocking::Response,
-) -> Result<(Vec<u8>, Option<String>), ApiError> {
-    let status = response.status();
-
-    let response_text = response
-        .text()
-        .map_err(|e| ApiError::RequestError(Arc::new(e)))?;
-
-    if !status.is_success() {
-        let _ = write_log(&format!(
-            "[WARN] AI provider returned non-success status: {}. Body: {}",
-            status,
-            truncate_for_log(&response_text, 2000)
-        ));
-        return Err(ApiError::ApiReturnedError {
-            status,
-            content: response_text,
-            finish_reason: Some("error".to_string()),
-        });
-    }
-
-    let response_data: ChatResponse = match serde_json::from_str(&response_text) {
-        Ok(data) => data,
-        Err(e) => {
-            let _ = write_log(&format!(
-                "[ERROR] Failed to parse AI provider image response JSON. Status: {}. Body: {}",
-                status,
-                truncate_for_log(&response_text, 2000)
-            ));
-            return Err(ApiError::ParseError(Arc::new(e.into())));
-        }
-    };
-
-    let _ = write_log(&format!(
-        "[DEBUG] Response summary: choices={}",
-        response_data.choices.len()
-    ));
-
-    let choice = response_data.choices.first().ok_or(ApiError::EmptyImageData)?;
-    let image = choice.message.images.first().ok_or(ApiError::EmptyImageData)?;
-    let url = image
-        .image_url
-        .as_ref()
-        .map(|u| u.url.as_str())
-        .ok_or(ApiError::EmptyImageData)?;
-
-    let _ = write_log(&format!(
-        "[DEBUG] Image URL kind: {}",
-        if url.to_ascii_lowercase().starts_with("data:image/") {
-            "data_url"
-        } else {
-            "http_url"
-        }
-    ));
-
-    let image_bytes = if let Some(b64) = extract_base64_from_data_url(url) {
-        let _ = write_log(&format!("[DEBUG] Decoding base64 image payload (chars={})", b64.len()));
-        base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| ApiError::ParseError(Arc::new(anyhow!(e))))?
-    } else {
-        let _ = write_log(&format!("[DEBUG] Downloading image from URL: {}", url));
-        client
-            .get(url)
-            .send()
-            .map_err(|e| ApiError::RequestError(Arc::new(e)))?
-            .bytes()
-            .map_err(|e| ApiError::RequestError(Arc::new(e)))?
-            .to_vec()
-    };
-
-    let _ = write_log(&format!("[DEBUG] Image bytes received: {}", image_bytes.len()));
-
-    if !looks_like_png(&image_bytes) {
-        let _ = write_log(
-            "[WARN] AI provider returned image bytes, but they do not look like a PNG. Forcing finish_reason='error' to trigger retry."
-        );
-        return Err(ApiError::ApiReturnedError {
-            status,
-            content: "Image bytes are not a valid PNG".to_string(),
-            finish_reason: Some("error".to_string()),
-        });
-    }
-
-    Ok((image_bytes, None))
+    let mut png = Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, ImageFormat::Png)
+        .context("Cannot encode generated image as PNG")?;
+    Ok(png.into_inner())
 }
 
 fn extract_base64_from_data_url(url: &str) -> Option<&str> {
@@ -894,202 +635,12 @@ fn truncate_for_log(s: &str, max_len: usize) -> String {
     }
     format!(
         "{}... [truncated, total_len={}]",
-        &s[..max_len],
+        &s[..(0..=max_len)
+            .rev()
+            .find(|&n| s.is_char_boundary(n))
+            .unwrap_or(0)],
         s.len()
     )
-}
-
-fn read_xai_image_config_from_env(provider_type: AiProviderType) -> Result<Option<XaiImageConfig>> {
-    if provider_type != AiProviderType::Xai {
-        return Ok(None);
-    }
-
-    let aspect_ratio = read_xai_aspect_ratio_from_env()?;
-    let resolution = read_xai_resolution_from_env()?;
-
-    Ok(Some(XaiImageConfig {
-        aspect_ratio,
-        resolution,
-    }))
-}
-
-fn read_xai_aspect_ratio_from_env() -> Result<String> {
-    match env::var("AI_PROVIDER_ILLUSTRATOR_ASPECT_RATIO") {
-        Ok(value) => parse_xai_aspect_ratio(&value),
-        Err(env::VarError::NotPresent) => Ok(XAI_DEFAULT_ASPECT_RATIO.to_string()),
-        Err(env::VarError::NotUnicode(_)) => Err(anyhow!(
-            "AI_PROVIDER_ILLUSTRATOR_ASPECT_RATIO contains invalid unicode"
-        )),
-    }
-}
-
-fn read_xai_resolution_from_env() -> Result<String> {
-    match env::var("AI_PROVIDER_ILLUSTRATOR_RESOLUTION") {
-        Ok(value) => parse_xai_resolution(&value),
-        Err(env::VarError::NotPresent) => Ok(XAI_DEFAULT_RESOLUTION.to_string()),
-        Err(env::VarError::NotUnicode(_)) => Err(anyhow!(
-            "AI_PROVIDER_ILLUSTRATOR_RESOLUTION contains invalid unicode"
-        )),
-    }
-}
-
-fn parse_xai_aspect_ratio(value: &str) -> Result<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Err(anyhow!(
-            "AI_PROVIDER_ILLUSTRATOR_ASPECT_RATIO must not be empty"
-        ));
-    }
-
-    const ALLOWED_ASPECT_RATIOS: [&str; 13] = [
-        "1:1",
-        "16:9",
-        "9:16",
-        "4:3",
-        "3:4",
-        "3:2",
-        "2:3",
-        "2:1",
-        "1:2",
-        "19.5:9",
-        "9:19.5",
-        "20:9",
-        "9:20",
-    ];
-
-    if normalized == XAI_DEFAULT_ASPECT_RATIO
-        || ALLOWED_ASPECT_RATIOS.contains(&normalized.as_str())
-    {
-        return Ok(normalized);
-    }
-
-    Err(anyhow!(
-        "AI_PROVIDER_ILLUSTRATOR_ASPECT_RATIO has invalid value '{}'. Allowed: auto|1:1|16:9|9:16|4:3|3:4|3:2|2:3|2:1|1:2|19.5:9|9:19.5|20:9|9:20",
-        value.trim()
-    ))
-}
-
-fn parse_xai_resolution(value: &str) -> Result<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Err(anyhow!(
-            "AI_PROVIDER_ILLUSTRATOR_RESOLUTION must not be empty"
-        ));
-    }
-
-    match normalized.as_str() {
-        "1k" | "2k" => Ok(normalized),
-        _ => Err(anyhow!(
-            "AI_PROVIDER_ILLUSTRATOR_RESOLUTION has invalid value '{}'. Allowed: 1k|2k",
-            value.trim()
-        )),
-    }
-}
-
-fn normalize_xai_image_bytes_to_png(image_bytes: &[u8]) -> Result<Vec<u8>> {
-    if looks_like_png(image_bytes) {
-        return Ok(image_bytes.to_vec());
-    }
-
-    let image_format = image::guess_format(image_bytes)
-        .context("Failed to determine XAI image format from response bytes")?;
-
-    match image_format {
-        ImageFormat::Jpeg | ImageFormat::Png => {}
-        other => {
-            return Err(anyhow!(
-                "XAI returned unsupported image format: {:?}. Expected JPEG or PNG",
-                other
-            ));
-        }
-    }
-
-    let decoded_image = image::load_from_memory_with_format(image_bytes, image_format)
-        .context("Failed to decode XAI image bytes")?;
-    let mut png_bytes = Cursor::new(Vec::new());
-    decoded_image
-        .write_to(&mut png_bytes, ImageFormat::Png)
-        .context("Failed to encode XAI image as PNG")?;
-
-    Ok(png_bytes.into_inner())
-}
-
-fn read_ai_provider_reasoning_from_env() -> Option<ReasoningConfig> {
-    // Env-driven, optional behavior:
-    // - if neither env is provided (or both empty), behave as before (no `reasoning` field)
-    // - if provided, attach `reasoning` object to request
-    let enabled_raw = env::var("AI_PROVIDER_ILLUSTRATOR_REASONING_ENABLED").ok();
-    let effort_raw = env::var("AI_PROVIDER_ILLUSTRATOR_REASONING_EFFORT").ok();
-
-    let mut enabled = enabled_raw
-        .as_deref()
-        .and_then(parse_optional_bool_env);
-
-    let effort = effort_raw
-        .as_deref()
-        .and_then(parse_optional_effort_env);
-
-    // Convenience + explicitness:
-    // If effort is provided but enabled isn't, set enabled based on effort.
-    if enabled.is_none() {
-        if let Some(e) = effort.as_deref() {
-            if e == "none" {
-                enabled = Some(false);
-            } else {
-                enabled = Some(true);
-            }
-        }
-    }
-
-    if enabled.is_none() && effort.is_none() {
-        return None;
-    }
-
-    Some(ReasoningConfig { enabled, effort })
-}
-
-fn parse_optional_bool_env(value: &str) -> Option<bool> {
-    let v = value.trim();
-    if v.is_empty() || v == "-" {
-        return None;
-    }
-
-    match v.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "y" | "on" => Some(true),
-        "0" | "false" | "no" | "n" | "off" => Some(false),
-        _ => {
-            let _ = write_log(&format!(
-                "[WARN] AI_PROVIDER_ILLUSTRATOR_REASONING_ENABLED has invalid value '{}'. Ignoring.",
-                v
-            ));
-            None
-        }
-    }
-}
-
-fn parse_optional_effort_env(value: &str) -> Option<String> {
-    let v = value.trim();
-    if v.is_empty() || v == "-" {
-        return None;
-    }
-
-    // Docs allow: xhigh, high, medium, low, minimal, none
-    let normalized = v.to_ascii_lowercase();
-    match normalized.as_str() {
-        "xhigh" | "high" | "medium" | "low" | "minimal" | "none" => Some(normalized),
-        _ => {
-            let _ = write_log(&format!(
-                "[WARN] AI_PROVIDER_ILLUSTRATOR_REASONING_EFFORT has invalid value '{}'. Allowed: xhigh|high|medium|low|minimal|none. Ignoring.",
-                v
-            ));
-            None
-        }
-    }
-}
-
-fn looks_like_png(bytes: &[u8]) -> bool {
-    const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-    bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
 }
 
 fn update_status(conn: &Connection, id: &str, status: &str) -> Result<()> {
@@ -1097,9 +648,12 @@ fn update_status(conn: &Connection, id: &str, status: &str) -> Result<()> {
         "UPDATE news SET status = ? WHERE id = ?",
         params![status, id],
     )?;
-    
+
     // Use write_log
-    write_log(&format!("[INFO] Updated status to '{}' for id '{}'", status, id))?;
+    write_log(&format!(
+        "[INFO] Updated status to '{}' for id '{}'",
+        status, id
+    ))?;
     Ok(())
 }
 
@@ -1123,9 +677,195 @@ enum ApiError {
     #[error("AI provider returned status {status} with finish_reason '{finish_reason:?}'. Body: {content}")]
     ApiReturnedError {
         status: reqwest::StatusCode,
-        content: String, // Include response body or diagnostic text
+        content: String,               // Include response body or diagnostic text
         finish_reason: Option<String>, // Used to trigger illustrator_retry logic
     },
     #[error("AI provider returned empty image data")]
     EmptyImageData,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    fn config(provider_type: AiProviderType, data: String, url: Option<&str>) -> AiProviderConfig {
+        AiProviderConfig {
+            provider_type,
+            api_key: "fixture-key".into(),
+            api_url: url.map(str::to_owned),
+            template: RequestTemplate::parse("before __NEWS__ after".into(), data).unwrap(),
+        }
+    }
+
+    #[test]
+    fn gemini_models_are_body_data_and_share_one_interactions_endpoint() {
+        let client = Client::new();
+        for model in ["first", "other/model"] {
+            let data = format!(
+                r#"{{"model":"{model}","input":{}"__PROMPT__"{}}}"#,
+                "[".repeat(512),
+                "]".repeat(512)
+            );
+            let provider = config(AiProviderType::Gemini, data.clone(), None);
+            let req = provider.request(&client, "story").unwrap().build().unwrap();
+            assert_eq!(
+                req.url().as_str(),
+                "https://generativelanguage.googleapis.com/v1beta/interactions"
+            );
+            assert_eq!(req.method(), reqwest::Method::POST);
+            assert_eq!(req.headers()["x-goog-api-key"], "fixture-key");
+            assert_eq!(req.headers()["api-revision"], "2026-05-20");
+            assert_eq!(req.headers()[CONTENT_TYPE], "application/json");
+            assert!(!req.headers().contains_key("authorization"));
+            assert_eq!(req.timeout(), Some(&Duration::from_secs(300)));
+            assert_eq!(
+                req.body().unwrap().as_bytes().unwrap(),
+                data.replace("__PROMPT__", "before story after").as_bytes()
+            );
+        }
+        let url = "https://proxy.invalid/custom";
+        let provider = config(AiProviderType::Gemini, r#""__PROMPT__""#.into(), Some(url));
+        assert_eq!(
+            provider
+                .request(&client, "x")
+                .unwrap()
+                .build()
+                .unwrap()
+                .url()
+                .as_str(),
+            url
+        );
+    }
+
+    #[test]
+    fn bearer_providers_send_the_configured_body() {
+        let client = Client::new();
+        for (kind, url) in [
+            ("META", "https://api.meta.ai/v1/images/generations"),
+            ("XAI", "https://api.x.ai/v1/images/generations"),
+            (
+                "OpenRouter",
+                "https://openrouter.ai/api/v1/chat/completions",
+            ),
+        ] {
+            let provider = config(
+                AiProviderType::parse(kind).unwrap(),
+                r#"{"x":["__PROMPT__"]}"#.into(),
+                None,
+            );
+            let req = provider.request(&client, "λ").unwrap().build().unwrap();
+            assert_eq!(req.url().as_str(), url);
+            assert_eq!(req.headers()["authorization"], "Bearer fixture-key");
+            assert!(!req.headers().contains_key("x-goog-api-key"));
+            assert_eq!(req.headers()[CONTENT_TYPE], "application/json");
+            assert_eq!(
+                req.body().unwrap().as_bytes().unwrap(),
+                r#"{"x":["before λ after"]}"#.as_bytes()
+            );
+        }
+    }
+
+    fn encoded_image(format: ImageFormat) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(2, 1, image::Rgb([48, 96, 144]));
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut buf, format)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn no_download(_: &str) -> Result<Vec<u8>, ApiError> {
+        panic!("unexpected image download")
+    }
+
+    fn assert_png_matches(png: &[u8], original: &[u8]) {
+        let actual = image::load_from_memory_with_format(png, ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(
+            actual,
+            image::load_from_memory(original).unwrap().to_rgba8()
+        );
+    }
+
+    #[test]
+    fn gemini_uses_generated_image_not_intermediate_content() {
+        let jpeg = encoded_image(ImageFormat::Jpeg);
+        let response = json!({"status":"completed", "steps":[
+            {"type":"thought","content":[{"type":"image","data":"not the result"}]},
+            {"type":"model_output","content":[{"type":"text","text":"ok"},{"type":"image","data":base64::engine::general_purpose::STANDARD.encode(&jpeg)}]}
+        ]});
+        let png = response_image(
+            AiProviderType::Gemini,
+            StatusCode::OK,
+            false,
+            &response.to_string(),
+            no_download,
+        )
+        .unwrap();
+        assert_png_matches(&png, &jpeg);
+        assert!(response_image(
+            AiProviderType::Gemini,
+            StatusCode::OK,
+            false,
+            r#"{"steps":[]}"#,
+            no_download
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn meta_and_xai_accept_base64_or_signed_image_urls() {
+        let webp = encoded_image(ImageFormat::WebP);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&webp);
+        let signed = "https://cdn.invalid/file?signature=fixture";
+        for kind in [AiProviderType::Meta, AiProviderType::Xai] {
+            let inline = json!({"data":[{"b64_json":b64}]}).to_string();
+            assert_png_matches(
+                &response_image(kind, StatusCode::OK, false, &inline, no_download).unwrap(),
+                &webp,
+            );
+            let remote = json!({"data":[{"url":signed}]}).to_string();
+            let png = encoded_image(ImageFormat::Png);
+            let output = response_image(kind, StatusCode::OK, false, &remote, |url| {
+                assert_eq!(url, signed);
+                Ok(png.clone())
+            })
+            .unwrap();
+            assert_eq!(output, png);
+            assert!(
+                response_image(kind, StatusCode::OK, false, r#"{"data":[{}]}"#, no_download)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn meta_stream_returns_the_completed_image() {
+        let png = encoded_image(ImageFormat::Png);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let stream = format!(": heartbeat\r\n\r\nevent: progress\r\ndata: ping\r\n\r\nevent: image_generation.completed\r\ndata: {{\"type\":\"image_generation.completed\",\r\ndata: \"b64_json\":\"{b64}\"}}");
+        assert_eq!(
+            response_image(
+                AiProviderType::Meta,
+                StatusCode::OK,
+                true,
+                &stream,
+                no_download
+            )
+            .unwrap(),
+            png
+        );
+        assert!(completed_meta_image("data: [DONE]\n\n").is_err());
+    }
+
+    #[test]
+    fn log_truncation_respects_utf8() {
+        assert_eq!(
+            truncate_for_log("abcČ", 4),
+            "abc... [truncated, total_len=5]"
+        );
+    }
 }
